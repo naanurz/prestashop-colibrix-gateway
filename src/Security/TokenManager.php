@@ -18,7 +18,7 @@ class TokenManager
     {
         $expires = time() + \Presta_Plugin::RETURN_TOKEN_TTL;
 
-        return $this->module->buildModuleLink('return', array(
+        return $this->module->rewriteGatewayPublicUrl($this->module->buildModuleLink('return', array(
             'cart_id' => (int) $cartId,
             'method' => (string) $method,
             'result' => (string) $result,
@@ -29,7 +29,7 @@ class TokenManager
                 (string) $method,
                 (int) $expires,
             )),
-        ), true);
+        ), true));
     }
 
     public function isValidReturnRequest($cartId, $secureKey, $method, $expires, $token)
