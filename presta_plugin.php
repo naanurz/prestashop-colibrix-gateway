@@ -261,19 +261,28 @@ class Presta_Plugin extends PaymentModule
 
     public function getNotifyUrl()
     {
-        $url = $this->context->link->getModuleLink($this->name, 'notify', array(), true);
+        return $this->rewriteGatewayPublicUrl(
+            $this->context->link->getModuleLink($this->name, 'notify', array(), true)
+        );
+    }
 
-        // The gateway calls this URL server-to-server. When the shop's public host
-        // is not reachable from the gateway (e.g. a local "localhost:PORT" dev host),
-        // an optional override rewrites only the scheme+host so the webhook is
-        // reachable inside the network; browser-facing return URLs are left intact.
-        // Empty by default, so it is inert for a normal merchant install.
+    /**
+     * Replace scheme+host on URLs sent to the gateway.
+     *
+     * CloudFront WAF blocks request bodies that contain localhost / private hosts.
+     * Browser redirects inside PrestaShop stay on the shop domain; only payload
+     * URLs (notify, success, fail, cancel) are rewritten.
+     */
+    public function rewriteGatewayPublicUrl($url)
+    {
         $override = trim((string) Configuration::get(self::CONFIG_NOTIFY_BASE_URL));
-        if ($override !== '') {
-            $url = preg_replace('#^https?://[^/]+#', rtrim($override, '/'), $url);
+        if ($override === '') {
+            return (string) $url;
         }
 
-        return $url;
+        $rewritten = preg_replace('#^https?://[^/]+#', rtrim($override, '/'), (string) $url);
+
+        return is_string($rewritten) ? $rewritten : (string) $url;
     }
 
     public function buildModuleLink($controller, array $params = array(), $ssl = true)
@@ -657,7 +666,8 @@ class Presta_Plugin extends PaymentModule
             && Configuration::updateValue(self::CONFIG_API_KEY, '')
             && Configuration::updateValue(self::CONFIG_SIGNATURE_KEY, '')
             && Configuration::updateValue(self::CONFIG_TEST_MODE, 0)
-            && Configuration::updateValue(self::CONFIG_DEBUG_MODE, 0);
+            && Configuration::updateValue(self::CONFIG_DEBUG_MODE, 0)
+            && Configuration::updateValue(self::CONFIG_NOTIFY_BASE_URL, '');
     }
 
     protected function uninstallConfiguration()
@@ -673,7 +683,8 @@ class Presta_Plugin extends PaymentModule
             && Configuration::deleteByName(self::CONFIG_API_KEY)
             && Configuration::deleteByName(self::CONFIG_SIGNATURE_KEY)
             && Configuration::deleteByName(self::CONFIG_TEST_MODE)
-            && Configuration::deleteByName(self::CONFIG_DEBUG_MODE);
+            && Configuration::deleteByName(self::CONFIG_DEBUG_MODE)
+            && Configuration::deleteByName(self::CONFIG_NOTIFY_BASE_URL);
     }
 
     protected function installOrderState()
@@ -721,6 +732,7 @@ class Presta_Plugin extends PaymentModule
 
         $projectId = (int) Tools::getValue(self::CONFIG_PROJECT_ID);
         $apiBaseUrl = trim((string) Tools::getValue(self::CONFIG_API_BASE_URL));
+        $publicBaseUrl = rtrim(trim((string) Tools::getValue(self::CONFIG_NOTIFY_BASE_URL)), '/');
 
         if ($projectId < 0) {
             $errors[] = $this->l('Project ID must be a positive number.');
@@ -728,6 +740,12 @@ class Presta_Plugin extends PaymentModule
 
         if ($apiBaseUrl !== '' && !Validate::isUrl($apiBaseUrl)) {
             $errors[] = $this->l('API Base URL must be a valid URL.');
+        }
+
+        if ($publicBaseUrl !== '' && !Validate::isUrl($publicBaseUrl)) {
+            $errors[] = $this->l('Public base URL must be a valid URL.');
+        } elseif ($publicBaseUrl !== '' && preg_match('/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i', $publicBaseUrl)) {
+            $errors[] = $this->l('Public base URL cannot be localhost. Use a tunnel host such as https://xxxx.ngrok-free.app');
         }
 
         if (!empty($errors)) {
@@ -742,10 +760,11 @@ class Presta_Plugin extends PaymentModule
         Configuration::updateValue(self::CONFIG_APM_DESCRIPTION, trim((string) Tools::getValue(self::CONFIG_APM_DESCRIPTION)));
         Configuration::updateValue(self::CONFIG_API_BASE_URL, $apiBaseUrl);
         Configuration::updateValue(self::CONFIG_PROJECT_ID, $projectId);
-        Configuration::updateValue(self::CONFIG_API_KEY, trim((string) Tools::getValue(self::CONFIG_API_KEY)));
-        Configuration::updateValue(self::CONFIG_SIGNATURE_KEY, trim((string) Tools::getValue(self::CONFIG_SIGNATURE_KEY)));
+        $this->updateSecretConfiguration(self::CONFIG_API_KEY, Tools::getValue(self::CONFIG_API_KEY));
+        $this->updateSecretConfiguration(self::CONFIG_SIGNATURE_KEY, Tools::getValue(self::CONFIG_SIGNATURE_KEY));
         Configuration::updateValue(self::CONFIG_TEST_MODE, (int) Tools::getValue(self::CONFIG_TEST_MODE));
         Configuration::updateValue(self::CONFIG_DEBUG_MODE, (int) Tools::getValue(self::CONFIG_DEBUG_MODE));
+        Configuration::updateValue(self::CONFIG_NOTIFY_BASE_URL, $publicBaseUrl);
 
         $this->apiClient = null;
         $this->payloadFactory = null;
@@ -822,6 +841,12 @@ class Presta_Plugin extends PaymentModule
                         ),
                         array(
                             'type' => 'text',
+                            'label' => $this->l('Public base URL'),
+                            'name' => self::CONFIG_NOTIFY_BASE_URL,
+                            'desc' => $this->l('Replaces localhost in notify/return URLs sent to the gateway. Example: https://xxxx.ngrok-free.app. Leave empty on a public shop.'),
+                        ),
+                        array(
+                            'type' => 'text',
                             'label' => $this->l('Project ID'),
                             'name' => self::CONFIG_PROJECT_ID,
                         ),
@@ -830,12 +855,14 @@ class Presta_Plugin extends PaymentModule
                             'label' => $this->l('API Key'),
                             'name' => self::CONFIG_API_KEY,
                             'autocomplete' => false,
+                            'desc' => $this->getSecretFieldDescription(self::CONFIG_API_KEY),
                         ),
                         array(
                             'type' => 'password',
                             'label' => $this->l('Signature Key'),
                             'name' => self::CONFIG_SIGNATURE_KEY,
                             'autocomplete' => false,
+                            'desc' => $this->getSecretFieldDescription(self::CONFIG_SIGNATURE_KEY),
                         ),
                         array(
                             'type' => 'switch',
@@ -871,11 +898,31 @@ class Presta_Plugin extends PaymentModule
             self::CONFIG_APM_DESCRIPTION => (string) Configuration::get(self::CONFIG_APM_DESCRIPTION),
             self::CONFIG_API_BASE_URL => (string) Configuration::get(self::CONFIG_API_BASE_URL),
             self::CONFIG_PROJECT_ID => (string) Configuration::get(self::CONFIG_PROJECT_ID),
-            self::CONFIG_API_KEY => (string) Configuration::get(self::CONFIG_API_KEY),
-            self::CONFIG_SIGNATURE_KEY => (string) Configuration::get(self::CONFIG_SIGNATURE_KEY),
+            self::CONFIG_API_KEY => '',
+            self::CONFIG_SIGNATURE_KEY => '',
             self::CONFIG_TEST_MODE => (int) Configuration::get(self::CONFIG_TEST_MODE),
             self::CONFIG_DEBUG_MODE => (int) Configuration::get(self::CONFIG_DEBUG_MODE),
+            self::CONFIG_NOTIFY_BASE_URL => (string) Configuration::get(self::CONFIG_NOTIFY_BASE_URL),
         );
+    }
+
+    protected function updateSecretConfiguration($name, $value)
+    {
+        $value = trim((string) $value);
+        if ($value === '') {
+            return;
+        }
+
+        Configuration::updateValue($name, $value);
+    }
+
+    protected function getSecretFieldDescription($name)
+    {
+        if (trim((string) Configuration::get($name)) === '') {
+            return $this->l('Required. The value is hidden after save.');
+        }
+
+        return $this->l('A key is already saved. Leave empty to keep it, or enter a new value to replace it.');
     }
 
     protected function getBooleanChoices()
